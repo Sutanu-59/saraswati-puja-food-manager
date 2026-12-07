@@ -1,4 +1,5 @@
 import sqlite3
+import re
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -13,12 +14,12 @@ import streamlit as st
 
 st.set_page_config(
     page_title="Saraswati Puja Food Manager",
-    # page_icon="🍱",
+    page_icon="🍱",
     layout="wide",
 )
 
 DB_PATH = Path(__file__).parent / "food_collection.db"
-PAGE_SIZE = 5
+PAGE_SIZE = 10
 
 
 # =========================================================
@@ -30,61 +31,33 @@ def get_connection():
 
 
 @st.cache_resource
-def reset_database_on_app_start():
-
-    with get_connection() as conn:
-        conn.execute("DELETE FROM students")
-        conn.commit()
-
-    return True
-
-
-reset_database_on_app_start()
 
 def initialize_database():
-    """Create tables and perform a one-time clean start for this app version.
-
-    The reset marker is stored in SQLite, so Streamlit reruns and later
-    launches will NOT erase collection changes.
-    """
     with get_connection() as conn:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS students (
-                student_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS students_by_sheet (
+                sheet_name TEXT NOT NULL,
+                student_id TEXT NOT NULL,
                 name TEXT NOT NULL,
                 class_name TEXT DEFAULT '',
                 section TEXT DEFAULT '',
                 food_status TEXT DEFAULT 'Not collected',
-                updated_at TEXT
+                updated_at TEXT,
+                PRIMARY KEY (sheet_name, student_id)
             )
             """
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS app_metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-            """
-        )
-
-        first_launch = conn.execute(
-            "SELECT value FROM app_metadata WHERE key = 'initial_data_reset_v1'"
-        ).fetchone()
-
-        if first_launch is None:
-            # Clear any old/test records once when this version is first run.
-            conn.execute("DELETE FROM students")
-            conn.execute(
-                "INSERT INTO app_metadata (key, value) VALUES (?, ?)",
-                ('initial_data_reset_v1', datetime.now().isoformat(timespec='seconds')),
-            )
-
         conn.commit()
 
 
 initialize_database()
+
+def generate_student_id(name, count):
+    first_name = name.strip().split()[0].lower()
+    first_name = re.sub(r'[^a-z0-9]', '', first_name)
+
+    return f"stu_{first_name}"
 
 
 # =========================================================
@@ -129,19 +102,6 @@ def find_column(columns, possible_names):
 # =========================================================
 
 def import_excel(uploaded_file):
-    """
-    Read every worksheet in the uploaded workbook and combine
-    the student rows into one collection.
-
-    Required columns (aliases accepted):
-      - Student_ID / Student ID / ID / Roll No
-      - Name / Student Name
-
-    Optional columns:
-      - Class
-      - Section
-      - Food_Status / Status
-    """
     workbook = pd.read_excel(
         uploaded_file,
         sheet_name=None,
@@ -149,8 +109,12 @@ def import_excel(uploaded_file):
         engine="openpyxl",
     )
 
-    all_rows = []
+    sheet_records = {}
     skipped_sheets = []
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # Global counter across all worksheets
+    student_counter = 1
 
     for sheet_name, sheet_df in workbook.items():
         if sheet_df.empty:
@@ -159,16 +123,13 @@ def import_excel(uploaded_file):
         sheet_df = sheet_df.copy()
         sheet_df.columns = [str(col).strip() for col in sheet_df.columns]
 
-        id_col = find_column(
-            sheet_df.columns,
-            ["student_id", "student id", "id", "roll no", "roll number", "admission no"],
-        )
+        # Student ID column is no longer required
         name_col = find_column(
             sheet_df.columns,
             ["name", "student name", "full name"],
         )
 
-        if id_col is None or name_col is None:
+        if name_col is None:
             skipped_sheets.append(sheet_name)
             continue
 
@@ -176,132 +137,159 @@ def import_excel(uploaded_file):
             sheet_df.columns,
             ["class", "class name", "grade"],
         )
+
         section_col = find_column(
             sheet_df.columns,
             ["section", "sec"],
         )
+
         status_col = find_column(
             sheet_df.columns,
             ["food status", "food_status", "status", "collection status"],
         )
 
         normalized = pd.DataFrame()
-        normalized["student_id"] = sheet_df[id_col].fillna("").astype(str).str.strip()
-        normalized["name"] = sheet_df[name_col].fillna("").astype(str).str.strip()
+
+        normalized["name"] = (
+            sheet_df[name_col].fillna("").astype(str).str.strip()
+        )
+
         normalized["class_name"] = (
             sheet_df[class_col].fillna("").astype(str).str.strip()
             if class_col else ""
         )
+
         normalized["section"] = (
             sheet_df[section_col].fillna("").astype(str).str.strip()
             if section_col else ""
         )
-        normalized["food_status"] = (
-            sheet_df[status_col].apply(normalize_status)
-            if status_col else "Not collected"
-        )
-        normalized["source_sheet"] = str(sheet_name)
 
+        normalized["food_status"] = "Not collected"
+
+        if status_col:
+            normalized["food_status"] = sheet_df[status_col].apply(
+                normalize_status
+            )
+
+        # Remove invalid student names
         normalized = normalized[
-            (normalized["student_id"] != "")
-            & (normalized["name"] != "")
-            & (normalized["student_id"].str.lower() != "nan")
+            (normalized["name"] != "")
             & (normalized["name"].str.lower() != "nan")
         ]
 
-        all_rows.append(normalized)
+        if not normalized.empty:
+            records = []
 
-    if not all_rows:
+            for row in normalized.itertuples(index=False):
+
+                student_id = generate_student_id(
+                    row.name,
+                    student_counter
+                )
+
+                records.append((
+                    str(sheet_name),
+                    student_id,
+                    row.name,
+                    row.class_name,
+                    row.section,
+                    row.food_status,
+                    timestamp,
+                ))
+
+                student_counter += 1
+
+            sheet_records[str(sheet_name)] = records
+
+    if not sheet_records:
         message = (
             "No valid student records were found. Each worksheet must contain "
-            "a Student_ID (or ID/Roll No) column and a Name column."
+            "a Name (or Student Name/Full Name) column."
         )
+
         if skipped_sheets:
             message += " Worksheets skipped: " + ", ".join(skipped_sheets)
+
         raise ValueError(message)
 
-    df = pd.concat(all_rows, ignore_index=True)
-
-    if df.empty:
-        raise ValueError(
-            "The workbook contains the required columns, but no valid student "
-            "rows were found. The existing database has been left unchanged."
-        )
-
-    # If the same ID appears more than once in the workbook,
-    # the last occurrence is used.
-    df = df.drop_duplicates(subset=["student_id"], keep="last")
-
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    records = [
-        (
-            row.student_id,
-            row.name,
-            row.class_name,
-            row.section,
-            row.food_status,
-            timestamp,
-        )
-        for row in df.itertuples(index=False)
-    ]
-
     with get_connection() as conn:
-        # Each successful upload becomes the complete current dataset.
-        # This resets the dashboard counts and old collection statuses to
-        # the values supplied by this workbook (or Not collected by default).
-        conn.execute("DELETE FROM students")
-        conn.executemany(
-            """
-            INSERT INTO students (
-                student_id, name, class_name, section, food_status, updated_at
+
+        # Replace previous workbook dataset
+        conn.execute("DELETE FROM students_by_sheet")
+
+        for records in sheet_records.values():
+            conn.executemany(
+                """
+                INSERT INTO students_by_sheet (
+                    sheet_name, student_id, name, class_name,
+                    section, food_status, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                records,
             )
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            records,
-        )
+
         conn.commit()
 
-    deleted_count = 0
+    total_records = sum(len(rows) for rows in sheet_records.values())
 
-    return len(records), len(workbook), skipped_sheets, deleted_count
+    return (
+        total_records,
+        len(sheet_records),
+        skipped_sheets,
+        list(sheet_records.keys())
+    )
 
 
 # =========================================================
 # DASHBOARD STATISTICS
 # =========================================================
 
-def get_statistics():
+def get_sheet_names():
     with get_connection() as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) FROM students"
-        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT DISTINCT sheet_name FROM students_by_sheet ORDER BY sheet_name COLLATE NOCASE"
+        ).fetchall()
+    return [row[0] for row in rows]
 
-        collected = conn.execute(
-            "SELECT COUNT(*) FROM students WHERE food_status = 'Collected'"
-        ).fetchone()[0]
 
+def get_statistics(sheet_name=None):
+    with get_connection() as conn:
+        if sheet_name is None:
+            total, collected = conn.execute(
+                """
+                SELECT COUNT(*),
+                       SUM(CASE WHEN food_status = 'Collected' THEN 1 ELSE 0 END)
+                FROM students_by_sheet
+                """
+            ).fetchone()
+        else:
+            total, collected = conn.execute(
+                """
+                SELECT COUNT(*),
+                       SUM(CASE WHEN food_status = 'Collected' THEN 1 ELSE 0 END)
+                FROM students_by_sheet
+                WHERE sheet_name = ?
+                """,
+                (sheet_name,),
+            ).fetchone()
+
+    total = total or 0
+    collected = collected or 0
     return total, collected, total - collected
 
 
-# =========================================================
-# SEARCH
-# =========================================================
-
-def get_matching_count(keyword, status):
+def get_matching_count(sheet_name, keyword, status):
     search_term = f"%{keyword.strip()}%"
-
     query = """
-        SELECT COUNT(*)
-        FROM students
-        WHERE (
-            student_id LIKE ?
-            OR name LIKE ?
-            OR class_name LIKE ?
-            OR section LIKE ?
-        )
+        SELECT COUNT(*) FROM students_by_sheet
+        WHERE sheet_name = ?
+          AND (
+            student_id LIKE ? OR name LIKE ?
+            OR class_name LIKE ? OR section LIKE ?
+          )
     """
-    params = [search_term] * 4
-
+    params = [sheet_name, search_term, search_term, search_term, search_term]
     if status != "All":
         query += " AND food_status = ?"
         params.append(status)
@@ -310,21 +298,18 @@ def get_matching_count(keyword, status):
         return conn.execute(query, params).fetchone()[0]
 
 
-def search_students(keyword, status, limit, offset):
+def search_students(sheet_name, keyword, status, limit, offset):
     search_term = f"%{keyword.strip()}%"
-
     query = """
         SELECT student_id, name, class_name, section, food_status, updated_at
-        FROM students
-        WHERE (
-            student_id LIKE ?
-            OR name LIKE ?
-            OR class_name LIKE ?
-            OR section LIKE ?
-        )
+        FROM students_by_sheet
+        WHERE sheet_name = ?
+          AND (
+            student_id LIKE ? OR name LIKE ?
+            OR class_name LIKE ? OR section LIKE ?
+          )
     """
-    params = [search_term] * 4
-
+    params = [sheet_name, search_term, search_term, search_term, search_term]
     if status != "All":
         query += " AND food_status = ?"
         params.append(status)
@@ -339,73 +324,54 @@ def search_students(keyword, status, limit, offset):
         return pd.read_sql_query(query, conn, params=params)
 
 
-# =========================================================
-# UPDATE COLLECTION STATUS
-# =========================================================
-
-def set_student_status(student_id, new_status):
+def set_student_status(sheet_name, student_id, new_status):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     with get_connection() as conn:
         conn.execute(
             """
-            UPDATE students
+            UPDATE students_by_sheet
             SET food_status = ?, updated_at = ?
-            WHERE student_id = ?
+            WHERE sheet_name = ? AND student_id = ?
             """,
-            (new_status, timestamp, student_id),
+            (new_status, timestamp, sheet_name, student_id),
         )
         conn.commit()
 
 
-# =========================================================
-# EXPORT UPDATED EXCEL
-# =========================================================
-
 def export_excel():
-    with get_connection() as conn:
-        df = pd.read_sql_query(
-            """
-            SELECT
-                student_id AS Student_ID,
-                name AS Name,
-                class_name AS Class,
-                section AS Section,
-                food_status AS Food_Status,
-                updated_at AS Updated_At
-            FROM students
-            ORDER BY name COLLATE NOCASE ASC, student_id ASC
-            """,
-            conn,
-        )
-
-    # Add serial numbers after alphabetical sorting.
-    df.insert(0, "Serial_No", range(1, len(df) + 1))
-
     output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(
-            writer,
-            index=False,
-            sheet_name="Food Collection",
-        )
+    sheet_names = get_sheet_names()
 
-        worksheet = writer.sheets["Food Collection"]
-        worksheet.freeze_panes = "A2"
-        worksheet.auto_filter.ref = worksheet.dimensions
-
-        # Make the exported workbook easier to read.
-        widths = {
-            "A": 12,
-            "B": 18,
-            "C": 28,
-            "D": 14,
-            "E": 14,
-            "F": 20,
-            "G": 22,
-        }
-        for column, width in widths.items():
-            worksheet.column_dimensions[column].width = width
+    with get_connection() as conn:
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            for sheet_name in sheet_names:
+                df = pd.read_sql_query(
+                    """
+                    SELECT
+                        student_id AS Student_ID,
+                        name AS Name,
+                        class_name AS Class,
+                        section AS Section,
+                        food_status AS Food_Status,
+                        updated_at AS Updated_At
+                    FROM students_by_sheet
+                    WHERE sheet_name = ?
+                    ORDER BY name COLLATE NOCASE ASC, student_id ASC
+                    """,
+                    conn,
+                    params=(sheet_name,),
+                )
+                df.insert(0, "Serial_No", range(1, len(df) + 1))
+                safe_name = str(sheet_name)[:31] or "Students"
+                df.to_excel(writer, index=False, sheet_name=safe_name)
+                ws = writer.sheets[safe_name]
+                ws.freeze_panes = "A2"
+                ws.auto_filter.ref = ws.dimensions
+                for col, width in {
+                    "A": 12, "B": 18, "C": 28, "D": 14,
+                    "E": 14, "F": 20, "G": 22,
+                }.items():
+                    ws.column_dimensions[col].width = width
 
     output.seek(0)
     return output.getvalue()
@@ -417,7 +383,7 @@ def export_excel():
 
 st.title("Saraswati Puja")
 st.subheader("Student Food Collection Management System")
-st.caption("Manage student food distribution records efficiently.")
+# st.caption("Manage student food distribution records efficiently.")
 
 st.divider()
 
@@ -431,8 +397,7 @@ uploaded_file = st.file_uploader(
     "Upload an Excel workbook (.xlsx)",
     type=["xlsx"],
     help=(
-        "All worksheets containing Student ID and Name columns will be read "
-        "and combined automatically."
+        "All valid worksheets are imported separately. Choose a worksheet below to view its students."
     ),
     key="student_excel_upload",
 )
@@ -449,16 +414,15 @@ if uploaded_file is not None:
 
     with info_col:
         st.caption(
-            "Every valid worksheet is included. Each successful upload replaces "
-            "the previous student list and starts collection counts from this workbook."
+            "Every valid worksheet is stored separately. A successful upload replaces the previous workbook data."
         )
 
     if import_clicked:
         try:
-            imported_count, sheet_count, skipped_sheets, removed_count = import_excel(uploaded_file)
+            imported_count, sheet_count, skipped_sheets, imported_sheets = import_excel(uploaded_file)
             st.success(
                 f"Student list refreshed: {imported_count} records loaded "
-                f"from {sheet_count} worksheet(s). Previous records and counts reset."
+                f"across {sheet_count} worksheet(s). Select a worksheet below to view its records."
             )
             if skipped_sheets:
                 st.warning(
@@ -474,19 +438,37 @@ if uploaded_file is not None:
 
 
 # =========================================================
-# DASHBOARD COUNTS
+# WORKSHEET SELECTOR
 # =========================================================
 
-total, collected, pending = get_statistics()
+available_sheets = get_sheet_names()
 
-if total > 0:
+if available_sheets:
     st.divider()
-    st.subheader("📊 Collection Overview")
+    st.subheader("📑 Select Worksheet")
 
+    selected_sheet = st.selectbox(
+        "Choose the worksheet whose student records you want to view",
+        available_sheets,
+        key="selected_worksheet",
+        on_change=lambda: st.session_state.update({"current_page": 1}),
+    )
+
+    total, collected, pending = get_statistics(selected_sheet)
+
+    st.subheader(f"📊 Collection Overview — {selected_sheet}")
     metric1, metric2, metric3 = st.columns(3)
     metric1.metric("Total Students", total)
     metric2.metric("Food Collected", collected)
     metric3.metric("Pending Collection", pending)
+
+    st.caption(
+        f"Workbook total across all worksheets: {get_statistics()[0]} students"
+    )
+else:
+    selected_sheet = None
+    total, collected, pending = 0, 0, 0
+    st.info("Upload an Excel workbook containing student data to get started.")
 
 
 # =========================================================
@@ -504,6 +486,7 @@ with search_col:
         placeholder="Start typing a student name, ID, class or section...",
         key="student_search",
         on_change=lambda: st.session_state.update({"current_page": 1}),
+        disabled=(selected_sheet is None),
     )
 
 with status_col:
@@ -512,20 +495,23 @@ with status_col:
         ["All", "Collected", "Not collected"],
         key="student_status_filter",
         on_change=lambda: st.session_state.update({"current_page": 1}),
+        disabled=(selected_sheet is None),
     )
 
 
 # =========================================================
-# ARROW-BASED PAGINATION
+# ARROW-BASED PAGINATION — 10 RECORDS PER PAGE
 # =========================================================
 
-matching_count = get_matching_count(keyword, status_filter)
+matching_count = (
+    get_matching_count(selected_sheet, keyword, status_filter)
+    if selected_sheet is not None else 0
+)
 total_pages = max(1, (matching_count + PAGE_SIZE - 1) // PAGE_SIZE)
 
 if "current_page" not in st.session_state:
     st.session_state.current_page = 1
 
-# Keep the current page valid after a search or status filter change.
 st.session_state.current_page = min(
     max(1, st.session_state.current_page),
     total_pages,
@@ -536,7 +522,7 @@ page_col1, page_col2, page_col3 = st.columns([1, 2, 1])
 with page_col1:
     if st.button(
         "← Previous",
-        disabled=st.session_state.current_page <= 1,
+        disabled=(selected_sheet is None or st.session_state.current_page <= 1),
         use_container_width=True,
     ):
         st.session_state.current_page -= 1
@@ -554,7 +540,7 @@ with page_col2:
 with page_col3:
     if st.button(
         "Next →",
-        disabled=st.session_state.current_page >= total_pages,
+        disabled=(selected_sheet is None or st.session_state.current_page >= total_pages),
         use_container_width=True,
     ):
         st.session_state.current_page += 1
@@ -569,6 +555,7 @@ st.subheader("📋 Student Records")
 
 offset = (st.session_state.current_page - 1) * PAGE_SIZE
 students = search_students(
+    selected_sheet,
     keyword,
     status_filter,
     PAGE_SIZE,
@@ -580,7 +567,7 @@ st.caption(
 )
 
 if students.empty:
-    if total == 0:
+    if selected_sheet is None:
         st.info("Upload an Excel workbook to display student records.")
     else:
         st.warning("No students match your search or selected status.")
@@ -639,11 +626,10 @@ else:
         if row_cols[4].button(
             action_label,
             key=f"status_{student_id}",
-            # size="small",
             use_container_width=False,
             type="primary" if next_status == "Collected" else "secondary",
         ):
-            set_student_status(student_id, next_status)
+            set_student_status(selected_sheet, student_id, next_status)
             st.rerun()
 
         st.divider()
@@ -656,8 +642,8 @@ else:
 st.divider()
 st.subheader("📥 Save Updated Student Records")
 st.caption(
-    "The downloaded workbook contains all imported students, sorted "
-    "alphabetically by name, with a fresh serial number for every record."
+    "The downloaded workbook preserves each worksheet separately. Students in each sheet "
+    "are sorted alphabetically and receive fresh serial numbers."
 )
 
 st.download_button(
@@ -669,6 +655,6 @@ st.download_button(
     disabled=(total == 0),
 )
 
-st.caption(
-    "Collection status changes are saved automatically in the local SQLite database."
-)
+# st.caption(
+#     "Collection status changes are saved automatically in the local SQLite database."
+# )
